@@ -37,8 +37,11 @@ const unprocessable = (message, code) =>
  * Projection start date: the activation payment date once paid, otherwise the
  * moment of calculation (i.e. "if you activated today").
  */
+const isPaid = (selection) =>
+  selection.activationStatus === ENUMS.SELECTION_ACTIVATION_STATUS.PAID;
+
 const projectionBasisFor = (selection) =>
-  selection.activationStatus === ENUMS.SELECTION_ACTIVATION_STATUS.PAID &&
+  isPaid(selection) &&
   selection.activationPaidAt
     ? {
         basis: ENUMS.PROJECTION_BASIS.ACTIVATION_PAID_DATE,
@@ -185,6 +188,25 @@ export const calculateForSelection = async (selectionId, user) => {
       [{ code: CODE.PLAN_LOCKED }],
     );
 
+  // A paid plan keeps what was paid; recalculating only updates its dates.
+  if (isPaid(selection) && existing) {
+    const stored = await Recommendation.findOne({ selectionId: selection._id }).lean();
+    const recommendation =
+      (await refreshPaidProjections(stored, inputs, selection)) ?? stored;
+    const first = recommendation.options[0];
+    return {
+      success: true,
+      message: "Your activation is paid, so only the projected dates were updated",
+      data: {
+        activationRequired: true,
+        goalAmount: first?.totalGoal ?? null,
+        activationPercentage: first?.activationPercentage ?? null,
+        totalActivationRequirement: recommendation.oneTimeOption.totalActivationRequirement,
+        recommendation: toParticipantView(recommendation),
+      },
+    };
+  }
+
   const plan = buildPlan(inputs, projectionBasisFor(selection));
   const recommendation = await saveSnapshot(
     selection._id,
@@ -301,7 +323,9 @@ const projectionsFingerprint = ({ projection, options, oneTimeOption }) =>
 
 /**
  * After payment the amounts are what was paid, so only the projected dates
- * follow the current timeline rules, counted from the payment date.
+ * follow the current timeline rules, counted from the payment date. Plans
+ * paid before the paid option was recorded get it here (one-time is the only
+ * option checkout charges today).
  */
 const refreshPaidProjections = async (recommendation, inputs, selection) => {
   const { projection, optionProjections, oneTimeProjection } = calculateProjections({
@@ -321,11 +345,20 @@ const refreshPaidProjections = async (recommendation, inputs, selection) => {
     })),
     oneTimeOption: { ...recommendation.oneTimeOption, projection: oneTimeProjection },
   };
-  if (projectionsFingerprint(refreshed) === projectionsFingerprint(recommendation)) return null;
+  const missingPaidOption = !recommendation.selectedOption;
+  if (
+    !missingPaidOption &&
+    projectionsFingerprint(refreshed) === projectionsFingerprint(recommendation)
+  )
+    return null;
 
   const $set = {
     projection: refreshed.projection,
     "oneTimeOption.projection": oneTimeProjection,
+    ...(missingPaidOption && {
+      selectedOption: RECOMMENDATION_ONE_TIME_KEY,
+      selectedOptionAt: selection.activationPaidAt ?? new Date(),
+    }),
   };
   optionProjections.forEach((optionProjection, index) => {
     $set[`options.${index}.projection`] = optionProjection;
@@ -379,7 +412,7 @@ const refreshStalePlan = async (recommendation, selection, user) => {
   try {
     const inputs = await loadPlanInputs(selection, user);
     if (inputs.planningOnly) return null;
-    return selection.activationStatus === ENUMS.SELECTION_ACTIVATION_STATUS.PAID
+    return isPaid(selection)
       ? await refreshPaidProjections(recommendation, inputs, selection)
       : await refreshUnpaidPlan(recommendation, inputs, selection);
   } catch (error) {

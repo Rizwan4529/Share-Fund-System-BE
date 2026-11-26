@@ -1,5 +1,5 @@
 import mongoose from "mongoose";
-import { ENUMS } from "#/utils/constants.js";
+import { ENUMS, RECOMMENDATION_ONE_TIME_KEY } from "#/utils/constants.js";
 import { toMinorUnits } from "#/config/stripe.js";
 import { writeAuditLog } from "#/features/audit-logs/audit-log.service.js";
 import { getPublishedLegalDocument } from "#/features/legal-documents/legal-document.service.js";
@@ -7,6 +7,7 @@ import LegalAcceptance from "#/features/legal-acceptances/legal-acceptance.model
 import FounderPlan from "#/features/founder-plans/founder-plan.model.js";
 import FounderPurchase from "#/features/founder-purchases/founder-purchase.model.js";
 import SuccessCenterSelection from "#/features/success-center-selections/success-center-selection.model.js";
+import Recommendation from "#/features/recommendations/recommendation.model.js";
 import User from "#/features/users/user.model.js";
 import Payment from "./payment.model.js";
 import { findFundingAccessPlan } from "./payment-pricing.js";
@@ -142,6 +143,16 @@ const activate = async (payment, session) => {
     },
     { session },
   );
+  if (result.modifiedCount === 1) {
+    // The plan records which option was paid. Checkout only charges the full
+    // one-time amount for now.
+    // TODO(installments): record the paced option once installments exist.
+    await Recommendation.updateOne(
+      { selectionId: payment.referenceId },
+      { $set: { selectedOption: RECOMMENDATION_ONE_TIME_KEY, selectedOptionAt: new Date() } },
+      { session },
+    );
+  }
   if (result.matchedCount === 0) {
     const selection = await SuccessCenterSelection.findById(payment.referenceId)
       .select("activationPaymentId")

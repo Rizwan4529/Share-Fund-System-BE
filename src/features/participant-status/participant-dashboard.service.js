@@ -115,6 +115,8 @@ const toRecommendationSummary = (recommendation, selection) => {
     activationPercentage: first?.activationPercentage ?? null,
     recommendedActivation: view.oneTimeOption?.totalActivationRequirement ?? null,
     affordabilityStatus: view.affordabilityStatus,
+    activationStatus: selection.activationStatus ?? ENUMS.SELECTION_ACTIVATION_STATUS.UNPAID,
+    activationPaidAt: selection.activationPaidAt ?? null,
     featuredOption: pickFeaturedOption(view),
     oneTimeOption: {
       totalActivationRequirement: view.oneTimeOption?.totalActivationRequirement ?? null,
@@ -156,7 +158,7 @@ export const getMyDashboard = async (user) => {
         ...owner,
         status: ENUMS.SUCCESS_CENTER_SELECTION_STATUS.ACTIVE,
       })
-        .select("programId categoryId obligationType status activationStatus selectedAt")
+        .select("programId categoryId obligationType status activationStatus activationPaidAt selectedAt")
         .populate("programId", "name programType")
         .populate("categoryId", "name")
         .sort({ selectedAt: -1 })
