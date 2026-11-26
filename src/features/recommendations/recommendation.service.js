@@ -13,6 +13,7 @@ import {
   calculateActivationPlan,
   resolveGoalAmount,
 } from "./activation-calculation.js";
+import { calculateProjections } from "./projection-calculation.js";
 import { toParticipantView } from "./recommendation-effective.js";
 
 const findOwnedSelection = async (selectionId, user) => {
@@ -48,9 +49,10 @@ const projectionBasisFor = (selection) =>
 /**
  * Upsert the single snapshot for a selection (a lost upsert race retries).
  * A new computed result needs a fresh admin review, so current overrides and
- * approval are cleared; the adminAdjustments history is kept.
+ * approval are cleared; the adminAdjustments history is kept. The chosen
+ * option is cleared unless the caller passes one that still fits.
  */
-const saveSnapshot = async (selectionId, fields) => {
+const saveSnapshot = async (selectionId, fields, { keepSelectedOption } = {}) => {
   const write = () =>
     Recommendation.findOneAndUpdate(
       { selectionId },
@@ -61,10 +63,11 @@ const saveSnapshot = async (selectionId, fields) => {
           adminAdjusted: false,
           adminOverrides: [],
           reviewStatus: ENUMS.RECOMMENDATION_REVIEW_STATUS.PENDING_REVIEW,
+          ...(keepSelectedOption && { selectedOption: keepSelectedOption }),
         },
         // A previously chosen plan may not exist in the new options.
         $unset: {
-          selectedOption: 1,
+          ...(!keepSelectedOption && { selectedOption: 1 }),
           approvedBy: 1,
           approvedAt: 1,
           adjustmentReason: 1,
@@ -80,8 +83,11 @@ const saveSnapshot = async (selectionId, fields) => {
   }
 };
 
-export const calculateForSelection = async (selectionId, user) => {
-  const selection = await findOwnedSelection(selectionId, user);
+/**
+ * Everything a plan is built from, with the same checks the participant sees
+ * when calculating. Planning-only programs return { planningOnly: true }.
+ */
+const loadPlanInputs = async (selection, user) => {
   if (selection.status !== ENUMS.SUCCESS_CENTER_SELECTION_STATUS.ACTIVE)
     throw unprocessable("This selection has been removed.", CODE.SELECTION_REMOVED);
 
@@ -91,17 +97,8 @@ export const calculateForSelection = async (selectionId, user) => {
   if (!program)
     throw new AppError("Success Center program not found", HTTP_STATUS.NOT_FOUND);
 
-  if (program.programType === ENUMS.SUCCESS_CENTER_PROGRAM_TYPE.PLANNING) {
-    return {
-      success: true,
-      message: "This is a planning-only program — no activation or payment is needed.",
-      data: {
-        activationRequired: false,
-        selectionId: selection._id,
-        programType: program.programType,
-      },
-    };
-  }
+  if (program.programType === ENUMS.SUCCESS_CENTER_PROGRAM_TYPE.PLANNING)
+    return { planningOnly: true, program };
 
   const profile = await SuccessProfile.findOne({ userId: user._id })
     .select("financials status")
@@ -130,6 +127,52 @@ export const calculateForSelection = async (selectionId, user) => {
       CODE.GOAL_AMOUNT_REQUIRED,
     );
 
+  const { resolved, settingsUsed } = await resolveActivationRules(program);
+  return { program, profile, goalAmount, resolved, settingsUsed };
+};
+
+const buildPlan = ({ program, profile, goalAmount, resolved }, projectionBasis) =>
+  calculateActivationPlan({
+    goalAmount,
+    financials: profile.financials,
+    rules: ruleValues(resolved),
+    projectionContext: { goalNature: program.goalNature, ...projectionBasis },
+  });
+
+const snapshotFields = (plan, { program, resolved, settingsUsed }, userId) => ({
+  userId,
+  inputSnapshot: plan.inputSnapshot,
+  options: plan.options,
+  oneTimeOption: plan.oneTimeOption,
+  projection: {
+    ...plan.projection,
+    // Report missing rules by the settings key an admin would set.
+    missingRules: plan.projection.missingRules.map(settingKeyForRule),
+  },
+  affordabilityStatus: plan.affordabilityStatus,
+  suggestedAlternatives: plan.suggestedAlternatives,
+  rulesVersionUsed: {
+    resolvedRules: resolved,
+    settings: settingsUsed,
+    programUpdatedAt: program.updatedAt,
+  },
+});
+
+export const calculateForSelection = async (selectionId, user) => {
+  const selection = await findOwnedSelection(selectionId, user);
+  const inputs = await loadPlanInputs(selection, user);
+  if (inputs.planningOnly) {
+    return {
+      success: true,
+      message: "This is a planning-only program — no activation or payment is needed.",
+      data: {
+        activationRequired: false,
+        selectionId: selection._id,
+        programType: inputs.program.programType,
+      },
+    };
+  }
+
   // An admin's adjustment (e.g. "not eligible yet", a lowered payment) stays
   // in force until an admin resets it — recalculating can't undo it.
   const existing = await Recommendation.findOne({ selectionId: selection._id })
@@ -142,35 +185,11 @@ export const calculateForSelection = async (selectionId, user) => {
       [{ code: CODE.PLAN_LOCKED }],
     );
 
-  const { resolved, settingsUsed } = await resolveActivationRules(program);
-  const plan = calculateActivationPlan({
-    goalAmount,
-    financials: profile.financials,
-    rules: ruleValues(resolved),
-    projectionContext: {
-      goalNature: program.goalNature,
-      ...projectionBasisFor(selection),
-    },
-  });
-
-  const recommendation = await saveSnapshot(selection._id, {
-    userId: user._id,
-    inputSnapshot: plan.inputSnapshot,
-    options: plan.options,
-    oneTimeOption: plan.oneTimeOption,
-    projection: {
-      ...plan.projection,
-      // Report missing rules by the settings key an admin would set.
-      missingRules: plan.projection.missingRules.map(settingKeyForRule),
-    },
-    affordabilityStatus: plan.affordabilityStatus,
-    suggestedAlternatives: plan.suggestedAlternatives,
-    rulesVersionUsed: {
-      resolvedRules: resolved,
-      settings: settingsUsed,
-      programUpdatedAt: program.updatedAt,
-    },
-  });
+  const plan = buildPlan(inputs, projectionBasisFor(selection));
+  const recommendation = await saveSnapshot(
+    selection._id,
+    snapshotFields(plan, inputs, user._id),
+  );
 
   return {
     success: true,
@@ -229,14 +248,155 @@ export const selectOptionForSelection = async (selectionId, option, user) => {
   };
 };
 
+/* --- Automatic refresh when the plan is opened --- */
+
+// Values the participant sees; a difference means the stored plan is stale.
+const projectionDates = (projection) => [
+  projection?.status ?? null,
+  ...[
+    projection?.growthPeriodStartDate,
+    projection?.growthPeriodCompletionDate,
+    projection?.eligibilityDate,
+    projection?.activationCompletionDate,
+    projection?.estimatedFundingRange?.earliest,
+    projection?.estimatedFundingRange?.latest,
+  ].map((date) => (date ? new Date(date).toISOString() : null)),
+];
+
+const sortedKeys = (object) =>
+  Object.fromEntries(Object.keys(object ?? {}).sort().map((key) => [key, object[key]]));
+
+const planFingerprint = (plan) =>
+  JSON.stringify({
+    options: plan.options.map((option) => [
+      option.label,
+      option.planTermMonths,
+      option.months,
+      option.scheduledPayment,
+      option.finalPayment ?? null,
+      option.totalActivationRequirement,
+      option.activationPercentage,
+      option.totalGoal,
+      option.affordable,
+      projectionDates(option.projection),
+    ]),
+    oneTime: [
+      plan.oneTimeOption?.totalActivationRequirement,
+      plan.oneTimeOption?.affordable,
+      projectionDates(plan.oneTimeOption?.projection),
+    ],
+    status: plan.affordabilityStatus,
+    projection: [plan.projection?.status, plan.projection?.missingRules?.length ?? 0],
+    inputs: sortedKeys(plan.inputSnapshot),
+  });
+
+const projectionsFingerprint = ({ projection, options, oneTimeOption }) =>
+  JSON.stringify([
+    projection?.status,
+    projection?.basis,
+    projection?.basisDate ? new Date(projection.basisDate).toISOString() : null,
+    options.map((option) => projectionDates(option.projection)),
+    projectionDates(oneTimeOption?.projection),
+  ]);
+
+/**
+ * After payment the amounts are what was paid, so only the projected dates
+ * follow the current timeline rules, counted from the payment date.
+ */
+const refreshPaidProjections = async (recommendation, inputs, selection) => {
+  const { projection, optionProjections, oneTimeProjection } = calculateProjections({
+    options: recommendation.options,
+    rules: ruleValues(inputs.resolved),
+    goalNature: inputs.program.goalNature,
+    ...projectionBasisFor(selection),
+  });
+  const refreshed = {
+    projection: {
+      ...projection,
+      missingRules: projection.missingRules.map(settingKeyForRule),
+    },
+    options: recommendation.options.map((option, index) => ({
+      ...option,
+      projection: optionProjections[index],
+    })),
+    oneTimeOption: { ...recommendation.oneTimeOption, projection: oneTimeProjection },
+  };
+  if (projectionsFingerprint(refreshed) === projectionsFingerprint(recommendation)) return null;
+
+  const $set = {
+    projection: refreshed.projection,
+    "oneTimeOption.projection": oneTimeProjection,
+  };
+  optionProjections.forEach((optionProjection, index) => {
+    $set[`options.${index}.projection`] = optionProjection;
+  });
+  return Recommendation.findOneAndUpdate({ _id: recommendation._id }, { $set }, { new: true }).lean();
+};
+
+/**
+ * Unpaid: rebuild the whole plan when its settings, program rules, Success
+ * Profile or goal changed. Compared on the stored start date, so an unchanged
+ * plan isn't rewritten just because a day has passed.
+ */
+const refreshUnpaidPlan = async (recommendation, inputs, selection) => {
+  const storedBasis =
+    recommendation.projection?.basis === ENUMS.PROJECTION_BASIS.CALCULATION_DATE &&
+    recommendation.projection?.basisDate
+      ? {
+          basis: ENUMS.PROJECTION_BASIS.CALCULATION_DATE,
+          basisDate: new Date(recommendation.projection.basisDate),
+        }
+      : projectionBasisFor(selection);
+  if (planFingerprint(buildPlan(inputs, storedBasis)) === planFingerprint(recommendation))
+    return null;
+
+  const plan = buildPlan(inputs, projectionBasisFor(selection));
+  // Keep the participant's choice when it's still in the plan and still fits.
+  const chosen = recommendation.selectedOption;
+  const stillFits =
+    chosen === RECOMMENDATION_ONE_TIME_KEY
+      ? plan.oneTimeOption.affordable
+      : plan.options.some((option) => option.label === chosen && option.affordable);
+  return saveSnapshot(selection._id, snapshotFields(plan, inputs, recommendation.userId), {
+    keepSelectedOption: chosen && stillFits && SELECTABLE_STATUSES.includes(plan.affordabilityStatus)
+      ? chosen
+      : undefined,
+  });
+};
+
+/**
+ * Opening the plan brings it up to date with the current rules, profile and
+ * payment date. Plans an admin adjusted or approved stay as reviewed, and a
+ * plan that can't be rebuilt right now (e.g. profile reopened) is shown as
+ * stored; the participant can still press Recalculate to see why.
+ */
+const refreshStalePlan = async (recommendation, selection, user) => {
+  if (
+    recommendation.adminOverrides?.length ||
+    recommendation.reviewStatus === ENUMS.RECOMMENDATION_REVIEW_STATUS.APPROVED
+  )
+    return null;
+  try {
+    const inputs = await loadPlanInputs(selection, user);
+    if (inputs.planningOnly) return null;
+    return selection.activationStatus === ENUMS.SELECTION_ACTIVATION_STATUS.PAID
+      ? await refreshPaidProjections(recommendation, inputs, selection)
+      : await refreshUnpaidPlan(recommendation, inputs, selection);
+  } catch (error) {
+    if (!(error instanceof AppError)) console.error("Plan refresh failed:", error);
+    return null;
+  }
+};
+
 export const getForSelection = async (selectionId, user) => {
-  await findOwnedSelection(selectionId, user);
-  const recommendation = await Recommendation.findOne({ selectionId }).lean();
-  if (!recommendation)
+  const selection = await findOwnedSelection(selectionId, user);
+  const stored = await Recommendation.findOne({ selectionId }).lean();
+  if (!stored)
     throw new AppError(
       "No activation plan has been calculated for this selection yet",
       HTTP_STATUS.NOT_FOUND,
     );
+  const recommendation = (await refreshStalePlan(stored, selection, user)) ?? stored;
   return {
     success: true,
     message: "Activation plan retrieved successfully",
